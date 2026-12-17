@@ -1,16 +1,53 @@
 ﻿#requires -Version 5.1
-# po0fw Windows one-click installer (run from an elevated PowerShell)
-# Usage: powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Tokens "pgnfw_xxx"
+# po0fw Windows one-click installer / uninstaller (run from an elevated PowerShell)
+# Install:   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Tokens "pgnfw_xxx"
+# Uninstall: powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Uninstall
 param(
-    [Parameter(Mandatory = $true)][string]$Tokens,
+    [string]$Tokens = $env:PO0FW_TOKENS,
     [string]$RawBase = "https://raw.githubusercontent.com/w0ven/po0fw/main",
-    [switch]$SkipInitialRun
+    [switch]$SkipInitialRun,
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
 
 $dir = Join-Path $env:ProgramData "po0fw"
+
+if ($Uninstall) {
+    Unregister-ScheduledTask -TaskName "po0fw" -Confirm:$false -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dir) {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "[po0fw] Scheduled task and files under $dir have been removed."
+    exit 0
+}
+
+if (-not $Tokens) {
+    throw "Missing -Tokens parameter. Usage: powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Tokens `"pgnfw_xxx`""
+}
+
+function Normalize-Po0fwTokens {
+    param([Parameter(Mandatory = $true)][string]$RawTokens)
+
+    $parts = $RawTokens -split '[,，|;、\s]+' | Where-Object { $_ -ne "" }
+    if (-not $parts -or $parts.Count -eq 0) {
+        throw "Token cannot be empty."
+    }
+
+    $normalized = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $parts) {
+        $item = $p.Trim()
+        if ($item -notmatch '^pgnfw_[A-Za-z0-9_-]+(@\d+)?$') {
+            throw "Invalid token format: '$item' (expected pgnfw_xxx or pgnfw_xxx@0; check if placeholder was left unedited)."
+        }
+        $normalized.Add($item)
+    }
+    return ($normalized -join ",")
+}
+
+$cleanTokens = Normalize-Po0fwTokens -RawTokens $Tokens
+
 $mainScript = Join-Path $dir "po0fw.ps1"
 $launcherScript = Join-Path $dir "po0fw-hidden.vbs"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -22,15 +59,21 @@ function Install-Po0fwFile {
     )
 
     $local = Join-Path $PSScriptRoot $Name
-    if (Test-Path $local) {
+    if (Test-Path -LiteralPath $local) {
         Copy-Item -LiteralPath $local -Destination $Destination -Force
         return
     }
 
     $download = "$Destination.download"
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$RawBase/windows/$Name" -OutFile $download
-        if (-not (Test-Path $download) -or (Get-Item $download).Length -eq 0) {
+        $webParams = @{
+            UseBasicParsing = $true
+            Uri = "$RawBase/windows/$Name"
+            OutFile = $download
+            TimeoutSec = 30
+        }
+        Invoke-WebRequest @webParams
+        if (-not (Test-Path -LiteralPath $download) -or (Get-Item -LiteralPath $download).Length -eq 0) {
             throw "Downloaded file is empty: $Name"
         }
         Move-Item -LiteralPath $download -Destination $Destination -Force
@@ -77,12 +120,10 @@ ConvertTo-Utf8Bom -Path $mainScript
 Assert-PowerShellSyntax -Path $mainScript
 
 Write-Host "[2/3] Writing configuration"
-Set-Content -LiteralPath (Join-Path $dir "po0fw.conf") -Value $Tokens -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $dir "po0fw.conf") -Value $cleanTokens -Encoding UTF8
 
 Write-Host "[3/3] Registering the silent scheduled task (10 minutes + network change)"
-# Use splatting instead of PowerShell backtick continuations. A backtick stops
-# working when copied text gains trailing whitespace, which made -Argument run
-# as a separate command and left the scheduled-task Action null.
+# Use splatting instead of PowerShell backtick continuations.
 $actionParameters = @{
     Execute = "wscript.exe"
     Argument = ('"{0}" //B //Nologo' -f $launcherScript)
@@ -99,6 +140,7 @@ $timerTrigger = New-ScheduledTaskTrigger @triggerParameters
 $eventClass = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
 $networkTrigger = New-CimInstance -CimClass $eventClass -ClientOnly
 $networkTrigger.Subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[(EventID=10000)]]</Select></Query></QueryList>'
+$networkTrigger.Delay = "PT3S"
 $networkTrigger.Enabled = $true
 
 $settingsParameters = @{
@@ -106,6 +148,7 @@ $settingsParameters = @{
     DontStopIfGoingOnBatteries = $true
     StartWhenAvailable = $true
     ExecutionTimeLimit = New-TimeSpan -Minutes 5
+    MultipleInstances = "IgnoreNew"
     Hidden = $true
 }
 $settings = New-ScheduledTaskSettingsSet @settingsParameters
