@@ -64,9 +64,10 @@ var isSurgeFamily =
 //   Loon / Quantumult X          → 毫秒
 // 写死 15 会让 Loon 只等 15 毫秒 → 必然超时 → 回调 error=null → 通知里显示 "(null)"。
 // 无法判定时干脆不传 timeout，交给模块声明的 timeout=60 兜底，避免再踩单位坑。
+// fork：高峰时段 po0 API 单次响应能拖到十几秒，超时留足余量，免得慢响应被当成失败。
 var REQUEST_TIMEOUT = null;
-if (isLoon || isQX) REQUEST_TIMEOUT = 15000;
-else if (isSurgeFamily) REQUEST_TIMEOUT = 15;
+if (isLoon || isQX) REQUEST_TIMEOUT = 30000;
+else if (isSurgeFamily) REQUEST_TIMEOUT = 30;
 
 function storeRead(key) {
   try {
@@ -153,6 +154,10 @@ function delay(ms) {
 // 服务端对重复 IP 幂等，重试 POST /add 不会重复占坑或推进淘汰队列，因此可安全重试。
 var HTTP_RETRY = 3;
 var HTTP_RETRY_DELAY_MS = 1500;
+// fork：429 是按 token 限频（同一 token 一分钟内只放行少数几次），短间隔重试只会再吃 429，要退避到下一个窗口。
+var RATE_LIMIT_DELAY_MS = 20000;
+// fork：cron 触发时的随机延后上限；模块里 cron 脚本的 timeout 要能容下它加上整轮重试
+var CRON_JITTER_MS = 60000;
 
 // 服务端瞬时异常也值得重试：po0 API 偶发返回裸 400（body 仅 "Error"）/ 5xx，
 // 几秒后同一 token 即成功。规范 JSON 错误（如 token 无效 {"code":400,...}）不重试。
@@ -184,7 +189,8 @@ function httpRequest(method, path, attempt) {
       else r.retried = HTTP_RETRY;
       return r;
     }
-    return delay(HTTP_RETRY_DELAY_MS * attempt).then(function () {
+    var wait = r.status === 429 ? RATE_LIMIT_DELAY_MS : HTTP_RETRY_DELAY_MS * attempt;
+    return delay(wait).then(function () {
       return httpRequest(method, path, attempt + 1);
     });
   });
@@ -433,11 +439,17 @@ function describe(index, ctx) {
       return;
     }
 
-    Promise.all(
-      tokens.map(function (t, i) {
-        return ensureWhitelisted(t, i);
+    // fork：cron 触发时先随机等一会再请求：所有用户的模块都在整 10 分钟同一秒打 po0 API，
+    // 那一刻响应会慢到超时；同一 token 的多台设备也会撞上限频。network-changed / 面板刷新照常立即执行。
+    var isCron = typeof $script !== "undefined" && $script && $script.type === "cron";
+    delay(isCron ? Math.floor(Math.random() * CRON_JITTER_MS) : 0)
+      .then(function () {
+        return Promise.all(
+          tokens.map(function (t, i) {
+            return ensureWhitelisted(t, i);
+          })
+        );
       })
-    )
       .then(function (results) {
         var okCount = 0;
         var exitIp = "?";

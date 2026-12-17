@@ -150,7 +150,7 @@ function runSharedClient({
     }),
   });
   assert.equal(srRes.requests.length, 2);
-  assert.equal(srRes.requests[0].timeout, 15);
+  assert.equal(srRes.requests[0].timeout, 30);
   assert.match(srRes.requests[0].url, /\/pgnfw_sr1\/add\?slot=0$/);
   assert.match(srRes.requests[1].url, /\/pgnfw_sr2\/add$/);
   assert.equal(srRes.done.icon, "checkmark.shield");
@@ -211,7 +211,7 @@ function runSharedClient({
       }),
     }),
   });
-  assert.equal(loonRes.requests[0].timeout, 15000);
+  assert.equal(loonRes.requests[0].timeout, 30000);
 }
 
 // 2. 测试瞬时裸 400 "Error" 重试自愈、规范 JSON 400 确定性报错（不再出现 0/undefined）与畸形 % 参数容错
